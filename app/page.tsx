@@ -1,103 +1,240 @@
-import Image from "next/image";
+'use client';
 
-export default function Home() {
+import { useCallback, useState, useEffect } from 'react';
+import { useDropzone } from 'react-dropzone';
+import dynamic from 'next/dynamic'; // Import dynamic
+import { UploadCloud, FileText, Loader, BotMessageSquare } from 'lucide-react';
+
+// --- Dynamically import the PDF viewer component with SSR disabled ---
+const PdfDisplay = dynamic(() => import('./components/PdfDisplay'), { 
+  ssr: false,
+  loading: () => <p>Loading PDF viewer...</p>
+});
+
+
+// --- Type Definitions ---
+type AppStatus = 'idle' | 'uploading' | 'uploaded' | 'processing' | 'complete' | 'error';
+
+interface ResultData {
+  summary: any;
+  [key: string]: any;
+}
+
+// --- Main Component ---
+export default function DocumentParserPage() {
+  // --- State Management (no changes here) ---
+  const [files, setFiles] = useState<File[]>([]);
+  const [status, setStatus] = useState<AppStatus>('idle');
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string>('');
+  
+  const [results, setResults] = useState<ResultData | null>(null);
+  const [selectedDoc, setSelectedDoc] = useState<File | null>(null);
+  const [selectedJsonView, setSelectedJsonView] = useState<'summary' | 'document'>('document');
+
+  // --- API Handlers and Effects (no changes here) ---
+  const onDrop = useCallback(async (acceptedFiles: File[]) => {
+    setFiles(acceptedFiles);
+    setStatus('uploading');
+    setErrorMessage('');
+
+    const formData = new FormData();
+    acceptedFiles.forEach(file => {
+      formData.append('files', file);
+    });
+
+    try {
+      const response = await fetch('http://localhost:8000/upload-documents/', {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!response.ok) throw new Error('File upload failed.');
+      
+      const data = await response.json();
+      console.log('Upload successful:', data);
+      setStatus('uploaded');
+    } catch (error) {
+      console.error(error);
+      setErrorMessage('Upload failed. Please ensure the backend is running and reachable.');
+      setStatus('error');
+    }
+  }, []);
+
+  const handleProcess = async () => {
+    setStatus('processing');
+    setErrorMessage('');
+    try {
+      const response = await fetch('http://localhost:8000/process-documents/', {
+        method: 'POST',
+      });
+      if (!response.ok) throw new Error('Failed to start processing.');
+      
+      const data = await response.json();
+      setJobId(data.job_id);
+    } catch (error) {
+      console.error(error);
+      setErrorMessage('Could not start processing. Please check the backend.');
+      setStatus('error');
+    }
+  };
+
+  useEffect(() => {
+    if (status !== 'processing' || !jobId) return;
+
+    const intervalId = setInterval(async () => {
+      try {
+        const response = await fetch(`http://localhost:8000/process/status/${jobId}`);
+        if (!response.ok) return;
+
+        const data = await response.json();
+        if (data.status === 'completed') {
+          clearInterval(intervalId);
+          await fetchAllResults();
+          setStatus('complete');
+          setSelectedDoc(files[0] || null);
+        } else if (data.status === 'failed') {
+          clearInterval(intervalId);
+          setErrorMessage(data.error || 'Processing failed on the backend.');
+          setStatus('error');
+        }
+      } catch (error) {
+        console.error('Polling error:', error);
+      }
+    }, 3000);
+
+    return () => clearInterval(intervalId);
+  }, [status, jobId, files]);
+
+  const fetchAllResults = async () => {
+    try {
+      const summaryRes = await fetch('http://localhost:8000/results/_summary.json');
+      const summaryData = await summaryRes.json();
+
+      const allResults: ResultData = { summary: summaryData };
+      
+      for (const file of files) {
+        const docName = file.name.replace('.pdf', '.json');
+        const docRes = await fetch(`http://localhost:8000/results/${docName}`);
+        allResults[file.name] = await docRes.json();
+      }
+      setResults(allResults);
+    } catch (error) {
+      console.error('Failed to fetch results:', error);
+      setErrorMessage('Could not retrieve processing results.');
+      setStatus('error');
+    }
+  };
+  
+  // --- UI Components ---
+  const { getRootProps, getInputProps, isDragActive } = useDropzone({
+    onDrop,
+    accept: { 'application/pdf': ['.pdf'] },
+  });
+
+  const renderContent = () => {
+    switch (status) {
+      case 'processing':
+        return (
+          <div className="text-center">
+            <Loader className="h-12 w-12 mx-auto animate-spin text-blue-500 mb-4" />
+            <h2 className="text-2xl font-semibold">Processing Documents...</h2>
+            <p className="text-slate-500 mt-2">This may take a few moments. We're analyzing your files.</p>
+          </div>
+        );
+
+      case 'complete':
+        return (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 h-full w-full">
+            {/* Left Panel: Document Viewer */}
+            <div className="flex flex-col h-full bg-slate-50 rounded-lg border">
+              <div className="p-4 border-b bg-white rounded-t-lg">
+                <label htmlFor="doc-selector" className="block text-sm font-medium text-slate-700 mb-2">
+                  Select Document to Preview
+                </label>
+                <select
+                  id="doc-selector"
+                  className="w-full p-2 border rounded-md"
+                  value={selectedDoc?.name || ''}
+                  onChange={(e) => setSelectedDoc(files.find(f => f.name === e.target.value) || null)}
+                >
+                  {files.map(file => (
+                    <option key={file.name} value={file.name}>{file.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex-grow overflow-y-auto p-4">
+                 {/* MODIFIED: Use the dynamically imported component */}
+                {selectedDoc && <PdfDisplay file={selectedDoc} />}
+              </div>
+            </div>
+
+            {/* Right Panel: JSON Viewer */}
+            <div className="flex flex-col h-full bg-slate-50 rounded-lg border">
+              <div className="p-4 border-b bg-white rounded-t-lg">
+                 <div className="flex items-center justify-between">
+                    <h3 className="text-lg font-semibold">Analysis Results</h3>
+                    <div className="flex gap-2">
+                      <button onClick={() => setSelectedJsonView('document')} className={`px-3 py-1 rounded-md text-sm ${selectedJsonView === 'document' ? 'bg-blue-500 text-white' : 'bg-slate-200'}`}>Document JSON</button>
+                      <button onClick={() => setSelectedJsonView('summary')} className={`px-3 py-1 rounded-md text-sm ${selectedJsonView === 'summary' ? 'bg-blue-500 text-white' : 'bg-slate-200'}`}>Summary JSON</button>
+                    </div>
+                 </div>
+              </div>
+              <div className="flex-grow overflow-y-auto font-mono text-sm p-4 bg-gray-800 text-green-400 rounded-b-lg">
+                <pre>
+                  <code>
+                    {selectedJsonView === 'summary' 
+                      ? JSON.stringify(results?.summary, null, 2)
+                      : JSON.stringify(results?.[selectedDoc?.name || ''], null, 2)
+                    }
+                  </code>
+                </pre>
+              </div>
+            </div>
+          </div>
+        );
+      
+      case 'idle':
+      case 'uploading':
+      case 'uploaded':
+      case 'error':
+      default:
+        // This part remains unchanged
+        return (
+          <div className="w-full max-w-2xl text-center">
+            <div {...getRootProps()} className={`p-10 border-2 border-dashed rounded-xl cursor-pointer transition-colors ${isDragActive ? 'border-blue-500 bg-blue-50' : 'border-slate-300 hover:border-blue-400'}`}>
+              <input {...getInputProps()} />
+              <UploadCloud className="h-16 w-16 mx-auto text-slate-400 mb-4" />
+              <h2 className="text-2xl font-semibold">Drag & Drop Your PDFs Here</h2>
+              <p className="text-slate-500 mt-2">or click to select files</p>
+            </div>
+            
+            {status === 'uploading' && <p className="mt-4 text-blue-600">Uploading...</p>}
+            
+            {files.length > 0 && status === 'uploaded' && (
+              <div className="mt-6 text-left">
+                <h3 className="font-semibold text-lg">Ready to Process:</h3>
+                <ul className="list-disc list-inside bg-slate-100 p-4 rounded-md mt-2">
+                  {files.map(file => (
+                    <li key={file.name} className="flex items-center gap-2"><FileText size={16} />{file.name}</li>
+                  ))}
+                </ul>
+                <button onClick={handleProcess} className="mt-4 w-full bg-blue-600 text-white font-bold py-3 px-4 rounded-lg hover:bg-blue-700 transition-colors flex items-center justify-center gap-2">
+                  <BotMessageSquare size={20}/>
+                  Start Analysis
+                </button>
+              </div>
+            )}
+
+            {status === 'error' && <p className="mt-4 text-red-600 bg-red-100 p-3 rounded-md">{errorMessage}</p>}
+          </div>
+        );
+    }
+  };
+
   return (
-    <div className="font-sans grid grid-rows-[20px_1fr_20px] items-center justify-items-center min-h-screen p-8 pb-20 gap-16 sm:p-20">
-      <main className="flex flex-col gap-[32px] row-start-2 items-center sm:items-start">
-        <Image
-          className="dark:invert"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={180}
-          height={38}
-          priority
-        />
-        <ol className="font-mono list-inside list-decimal text-sm/6 text-center sm:text-left">
-          <li className="mb-2 tracking-[-.01em]">
-            Get started by editing{" "}
-            <code className="bg-black/[.05] dark:bg-white/[.06] font-mono font-semibold px-1 py-0.5 rounded">
-              app/page.tsx
-            </code>
-            .
-          </li>
-          <li className="tracking-[-.01em]">
-            Save and see your changes instantly.
-          </li>
-        </ol>
-
-        <div className="flex gap-4 items-center flex-col sm:flex-row">
-          <a
-            className="rounded-full border border-solid border-transparent transition-colors flex items-center justify-center bg-foreground text-background gap-2 hover:bg-[#383838] dark:hover:bg-[#ccc] font-medium text-sm sm:text-base h-10 sm:h-12 px-4 sm:px-5 sm:w-auto"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={20}
-              height={20}
-            />
-            Deploy now
-          </a>
-          <a
-            className="rounded-full border border-solid border-black/[.08] dark:border-white/[.145] transition-colors flex items-center justify-center hover:bg-[#f2f2f2] dark:hover:bg-[#1a1a1a] hover:border-transparent font-medium text-sm sm:text-base h-10 sm:h-12 px-4 sm:px-5 w-full sm:w-auto md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Read our docs
-          </a>
-        </div>
-      </main>
-      <footer className="row-start-3 flex gap-[24px] flex-wrap items-center justify-center">
-        <a
-          className="flex items-center gap-2 hover:underline hover:underline-offset-4"
-          href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <Image
-            aria-hidden
-            src="/file.svg"
-            alt="File icon"
-            width={16}
-            height={16}
-          />
-          Learn
-        </a>
-        <a
-          className="flex items-center gap-2 hover:underline hover:underline-offset-4"
-          href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <Image
-            aria-hidden
-            src="/window.svg"
-            alt="Window icon"
-            width={16}
-            height={16}
-          />
-          Examples
-        </a>
-        <a
-          className="flex items-center gap-2 hover:underline hover:underline-offset-4"
-          href="https://nextjs.org?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <Image
-            aria-hidden
-            src="/globe.svg"
-            alt="Globe icon"
-            width={16}
-            height={16}
-          />
-          Go to nextjs.org →
-        </a>
-      </footer>
-    </div>
+    <main className="flex min-h-screen w-full items-center justify-center bg-slate-100 p-8">
+      {renderContent()}
+    </main>
   );
 }
